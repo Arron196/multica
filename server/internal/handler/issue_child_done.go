@@ -12,42 +12,14 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-// notifyParentOfChildStatusChange posts a top-level system comment on the
-// parent issue when a child issue transitions into `done` or `in_review`.
-// This replaces the agent-prompt rule that previously made child agents post
-// the notification themselves (PR #2918 user feedback — the agent rule caused
-// self-mention loops, planner ping-pong, and accidental `MUL-` prefix
-// hardcoding because the agent did not always know the workspace prefix).
+// notifyParentOfChildStatusChange posts a top-level system comment when a
+// child issue transitions into `done` or `in_review`.
 //
-// Guards on whether the comment fires at all:
-//   - prev.Status must not already equal issue.Status (idempotent — repeat
-//     saves of the same status do not re-fire; only the transition fires)
-//   - issue.Status must be "done" or "in_review"
-//   - issue.ParentIssueID must be set
-//   - parent must not be "done" or "cancelled" — the parent is already
-//     closed and a notification has no follow-up to drive
-//   - parent assignee must not be a member (human). Humans read their
-//     issues manually; an automated system comment is pure noise for them
-//     and there is nothing to "trigger" on a human assignee. Skipping the
-//     comment entirely (Bohan's call on MUL-2538) also sidesteps the
-//     mention question — no comment, no mention, no inbox row.
-//
-// The comment is inserted directly via db.Queries (not through the
-// CreateComment HTTP handler) so it bypasses the generic on_comment trigger
-// path. When the parent has an agent or squad assignee, the comment body
-// embeds a single `mention://{agent,squad}/<id>` link that targets the
-// parent assignee — Bohan's product call on MUL-2538 ("system child-done
-// comment 无脑 mention parent assignee，member/squad/agent 都覆盖", later
-// narrowed to skip member assignees outright). To keep the platform in
-// control of side effects, the cmd/server notification + subscriber
-// listeners still skip system comments wholesale, so smuggled mentions from
-// the child title cannot light up unrelated members. The parent assignee's
-// own trigger is fired explicitly by dispatchParentAssigneeTrigger below,
-// with the loop and idempotency guards documented there.
-//
-// Errors are logged at warn level and swallowed: this is a best-effort
-// notification on the side of a successful status update; failing it must
-// not roll back the user's status change.
+// Two paths diverge after the shared guards:
+//   - done → postChildDoneOnParent: comment on the PARENT issue, with
+//     parent-terminal and member-assignee skip guards.
+//   - in_review → postChildInReviewOnChild: comment on the CHILD issue,
+//     no parent-terminal check, no member skip.
 func (h *Handler) notifyParentOfChildStatusChange(ctx context.Context, prev, issue db.Issue) {
 	if !issue.ParentIssueID.Valid {
 		return
@@ -63,43 +35,42 @@ func (h *Handler) notifyParentOfChildStatusChange(ctx context.Context, prev, iss
 			"parent_id", uuidToString(issue.ParentIssueID))
 		return
 	}
-	if parent.Status == "done" || parent.Status == "cancelled" {
-		return
-	}
-	// Human-assigned parents read their own timeline; an automated system
-	// comment is just noise and there is no agent task to trigger. Skip the
-	// whole notification (comment + mention + inbox row) — MUL-2538.
-	if parent.AssigneeType.Valid && parent.AssigneeType.String == "member" {
-		return
+
+	// Parent-terminal and member-assignee guards apply ONLY to the done
+	// path. For in_review the comment lands on the child issue and the
+	// parent's lifecycle state is irrelevant.
+	if issue.Status == "done" {
+		if parent.Status == "done" || parent.Status == "cancelled" {
+			return
+		}
+		if parent.AssigneeType.Valid && parent.AssigneeType.String == "member" {
+			return
+		}
 	}
 
-	prefix := h.getIssuePrefix(ctx, issue.WorkspaceID)
-	identifier := prefix + "-" + strconv.Itoa(int(issue.Number))
-	childID := uuidToString(issue.ID)
-	title := sanitizeChildTitleForSystemComment(issue.Title)
+	switch issue.Status {
+	case "done":
+		h.postChildDoneOnParent(ctx, parent, issue)
+	case "in_review":
+		h.postChildInReviewOnChild(ctx, parent, issue)
+	}
+}
 
-	// Build the parent-assignee mention prefix. Empty when the parent has no
-	// assignee or the assignee row is missing (deleted member, archived
-	// agent the workspace lost track of, etc.).
+// postChildDoneOnParent posts the "is done" system comment on the parent
+// issue and dispatches the parent-assignee trigger. This is the extracted
+// original done path — behaviour is unchanged.
+func (h *Handler) postChildDoneOnParent(ctx context.Context, parent, child db.Issue) {
+	prefix := h.getIssuePrefix(ctx, child.WorkspaceID)
+	identifier := prefix + "-" + strconv.Itoa(int(child.Number))
+	childID := uuidToString(child.ID)
+	title := sanitizeChildTitleForSystemComment(child.Title)
 	mentionPrefix := h.buildParentAssigneeMention(ctx, parent)
 
-	var content string
-	switch issue.Status {
-	case "in_review":
-		content = fmt.Sprintf(
-			"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is now in review. Coordinate code review and approve or request changes.",
-			mentionPrefix, identifier, childID, title,
-		)
-	default: // "done"
-		content = fmt.Sprintf(
-			"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is done. Confirm whether to advance the next step on this parent (and promote any waiting `backlog` sub-issues).",
-			mentionPrefix, identifier, childID, title,
-		)
-	}
+	content := fmt.Sprintf(
+		"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is done. Confirm whether to advance the next step on this parent (and promote any waiting `backlog` sub-issues).",
+		mentionPrefix, identifier, childID, title,
+	)
 
-	// author_type='system', author_id=zero UUID. The zero UUID is a valid 16
-	// byte value and the column is NOT NULL; frontend code should branch on
-	// author_type === 'system' rather than on the UUID value.
 	comment, err := h.Queries.CreateComment(ctx, db.CreateCommentParams{
 		IssueID:     parent.ID,
 		WorkspaceID: parent.WorkspaceID,
@@ -125,13 +96,54 @@ func (h *Handler) notifyParentOfChildStatusChange(ctx context.Context, prev, iss
 		"issue_status":        parent.Status,
 	})
 
-	// Dispatch the explicit trigger / inbox row for the parent assignee.
-	// Listener-level mention parsing is intentionally NOT involved (the
-	// notification + subscriber listeners both short-circuit on
-	// author_type='system'); this keeps smuggled mentions from the child
-	// title inert and gives the platform a single place to apply the loop
-	// and idempotency guards.
-	h.dispatchParentAssigneeTrigger(ctx, parent, issue, comment)
+	h.dispatchParentAssigneeTrigger(ctx, parent, child, comment)
+}
+
+// postChildInReviewOnChild posts the "is now in review" system comment on
+// the CHILD issue (not the parent) and dispatches a trigger that targets
+// the parent assignee on the child issue. This lets the parent's leader
+// coordinate code review directly on the child.
+func (h *Handler) postChildInReviewOnChild(ctx context.Context, parent, child db.Issue) {
+	prefix := h.getIssuePrefix(ctx, child.WorkspaceID)
+	identifier := prefix + "-" + strconv.Itoa(int(child.Number))
+	childID := uuidToString(child.ID)
+	title := sanitizeChildTitleForSystemComment(child.Title)
+	mentionPrefix := h.buildParentAssigneeMention(ctx, parent)
+
+	content := fmt.Sprintf(
+		"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is now in review. Coordinate code review and approve or request changes.",
+		mentionPrefix, identifier, childID, title,
+	)
+
+	// Comment goes to the CHILD issue.
+	comment, err := h.Queries.CreateComment(ctx, db.CreateCommentParams{
+		IssueID:     child.ID,
+		WorkspaceID: child.WorkspaceID,
+		AuthorType:  "system",
+		AuthorID:    pgtype.UUID{Valid: true},
+		Content:     content,
+		Type:        "system",
+		ParentID:    pgtype.UUID{Valid: false},
+	})
+	if err != nil {
+		slog.Warn("child in_review: create system comment failed",
+			"error", err,
+			"child_id", childID,
+			"parent_id", uuidToString(parent.ID))
+		return
+	}
+
+	// WebSocket event targets the CHILD issue.
+	h.publish(protocol.EventCommentCreated, uuidToString(child.WorkspaceID), "system", "", map[string]any{
+		"comment":             commentToResponse(comment, nil, nil),
+		"issue_title":         child.Title,
+		"issue_assignee_type": textToPtr(child.AssigneeType),
+		"issue_assignee_id":   uuidToPtr(child.AssigneeID),
+		"issue_status":        child.Status,
+	})
+
+	// Dispatch the parent assignee trigger on the CHILD issue.
+	h.dispatchChildAssigneeTrigger(ctx, parent, child, comment)
 }
 
 // sanitizeChildTitleForSystemComment removes mention-style markdown from a
@@ -208,44 +220,9 @@ func sanitizeMentionLabel(name string) string {
 	return cleaned
 }
 
-// dispatchParentAssigneeTrigger fires the explicit side effect that pairs
-// with the @mention link in the system comment body — an agent task for
-// agent or squad-leader assignees. Member assignees never reach this code
-// path; notifyParentOfChildStatusChange skips them outright. The generic comment
-// listener is intentionally bypassed (it short-circuits on
-// author_type='system'), so this is the single place where the platform
-// applies loop and idempotency guards for the child-done notification.
-//
-// Side-effect semantics (intentionally narrower than a normal @mention):
-//   - agent parent: one EnqueueTaskForMention on the parent assignee, same
-//     trigger surface as a real @-mention so dedupe and readiness checks
-//     match what users already rely on.
-//   - squad parent: one EnqueueTaskForSquadLeader on the squad LEADER only.
-//     Unlike a human @squad mention, this does NOT fan out to squad members
-//     — child-done is a coordination signal, the leader decides whether
-//     and how to wake the rest of the squad. Documented here so reviewers
-//     don't read "system mention" as inheriting the full member fan-out.
-//   - notification_preference is not consulted: this is a platform routing
-//     signal targeted at the assignee that already owns the parent, not a
-//     general notification. Per-user mute settings are evaluated by the
-//     downstream agent_task / inbox pipeline once the task is dispatched.
-//   - notification_listeners.go short-circuits on author_type='system', so
-//     subscriber emails and member-inbox rows from smuggled mentions in the
-//     child title are inert — only the explicit dispatch below runs.
-//
-// Guards applied here:
-//   - No-op when the parent has no assignee row.
-//   - Loop guard: skip when the agent that effectively "owns" the child
-//     (its agent assignee, or the leader of its squad assignee) is the same
-//     agent the parent would trigger (the parent agent itself, or the
-//     parent squad's leader). Without this an agent that drives both child
-//     and parent immediately re-runs on the parent and can post another
-//     child, looping — including the cross-squad case where two different
-//     squads share a leader.
-//   - Idempotency: HasPendingTaskForIssueAndAgent dedupes rapid-fire enqueues
-//     for the same parent (e.g. two children finishing back-to-back).
-//   - Readiness: archived agents / missing runtimes are silently skipped
-//     so a closed-out agent does not surface as a phantom assignee.
+// dispatchParentAssigneeTrigger fires the explicit side effect for the
+// done path — an agent task for agent or squad-leader assignees on the
+// parent issue. Member assignees never reach this code path.
 func (h *Handler) dispatchParentAssigneeTrigger(ctx context.Context, parent, child db.Issue, systemComment db.Comment) {
 	if !parent.AssigneeType.Valid || !parent.AssigneeID.Valid {
 		return
@@ -259,9 +236,25 @@ func (h *Handler) dispatchParentAssigneeTrigger(ctx context.Context, parent, chi
 	}
 }
 
+// dispatchChildAssigneeTrigger fires the explicit side effect for the
+// in_review path — an agent task for agent or squad-leader assignees on
+// the CHILD issue. This lets the parent assignee coordinate code review
+// directly on the child.
+func (h *Handler) dispatchChildAssigneeTrigger(ctx context.Context, parent, child db.Issue, systemComment db.Comment) {
+	if !parent.AssigneeType.Valid || !parent.AssigneeID.Valid {
+		return
+	}
+
+	switch parent.AssigneeType.String {
+	case "agent":
+		h.triggerChildReviewAgent(ctx, parent, child, systemComment.ID)
+	case "squad":
+		h.triggerChildReviewSquad(ctx, parent, child, systemComment.ID)
+	}
+}
+
 // triggerChildDoneAgent enqueues a mention-style task for the parent's
-// agent assignee, applying the self-trigger guard documented on
-// dispatchParentAssigneeTrigger. Used for both done and in_review transitions.
+// agent assignee on the PARENT issue, applying the self-trigger guard.
 func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent, child db.Issue, triggerCommentID pgtype.UUID) {
 	if owner := h.effectiveChildAgentOwner(ctx, child); owner.Valid &&
 		uuidToString(owner) == uuidToString(parent.AssigneeID) {
@@ -293,12 +286,7 @@ func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent, child db.Is
 }
 
 // triggerChildDoneSquad enqueues a leader-role task for the parent's squad
-// assignee, applying the self-trigger guard against:
-//   - same squad on both sides (the leader already observed the child via
-//     its own coordination cycle), and
-//   - same effective leader on both sides — child agent == leader, or
-//     child squad's leader == this squad's leader (the cross-squad shared
-//     leader loop).
+// assignee on the PARENT issue, applying the self-trigger guard.
 func (h *Handler) triggerChildDoneSquad(ctx context.Context, parent, child db.Issue, triggerCommentID pgtype.UUID) {
 	squad, err := h.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
 		ID:          parent.AssigneeID,
@@ -308,14 +296,9 @@ func (h *Handler) triggerChildDoneSquad(ctx context.Context, parent, child db.Is
 		return
 	}
 
-	// Same-squad child → the leader has already observed the work via its
-	// own coordination cycle on the child; firing again on the parent would
-	// just re-trigger the same leader run with no new signal.
 	if childAssigneeIsSquad(child, parent.AssigneeID) {
 		return
 	}
-	// Shared-leader loop: child driven directly by the parent squad's leader,
-	// or by another squad whose leader is the same agent.
 	if owner := h.effectiveChildAgentOwner(ctx, child); owner.Valid &&
 		uuidToString(owner) == uuidToString(squad.LeaderID) {
 		return
@@ -343,20 +326,87 @@ func (h *Handler) triggerChildDoneSquad(ctx context.Context, parent, child db.Is
 	}
 }
 
+// triggerChildReviewAgent enqueues a mention-style task for the parent's
+// agent assignee on the CHILD issue. This lets the parent agent coordinate
+// code review directly on the child. Self-trigger guard prevents loops.
+func (h *Handler) triggerChildReviewAgent(ctx context.Context, parent, child db.Issue, triggerCommentID pgtype.UUID) {
+	if owner := h.effectiveChildAgentOwner(ctx, child); owner.Valid &&
+		uuidToString(owner) == uuidToString(parent.AssigneeID) {
+		return
+	}
+
+	agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
+		ID:          parent.AssigneeID,
+		WorkspaceID: parent.WorkspaceID,
+	})
+	if err != nil || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
+		return
+	}
+
+	// Idempotency: check the CHILD issue for pending tasks.
+	hasPending, err := h.Queries.HasPendingTaskForIssueAndAgent(ctx, db.HasPendingTaskForIssueAndAgentParams{
+		IssueID: child.ID,
+		AgentID: parent.AssigneeID,
+	})
+	if err != nil || hasPending {
+		return
+	}
+
+	// Task is enqueued on the CHILD issue.
+	if _, err := h.TaskService.EnqueueTaskForMention(ctx, child, parent.AssigneeID, triggerCommentID); err != nil {
+		slog.Warn("child in_review: enqueue review agent task failed",
+			"error", err,
+			"child_id", uuidToString(child.ID),
+			"agent_id", uuidToString(parent.AssigneeID))
+	}
+}
+
+// triggerChildReviewSquad enqueues a leader-role task for the parent's
+// squad assignee on the CHILD issue. This lets the squad leader coordinate
+// code review directly on the child. Self-trigger guard prevents loops.
+func (h *Handler) triggerChildReviewSquad(ctx context.Context, parent, child db.Issue, triggerCommentID pgtype.UUID) {
+	squad, err := h.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
+		ID:          parent.AssigneeID,
+		WorkspaceID: parent.WorkspaceID,
+	})
+	if err != nil {
+		return
+	}
+
+	if childAssigneeIsSquad(child, parent.AssigneeID) {
+		return
+	}
+	if owner := h.effectiveChildAgentOwner(ctx, child); owner.Valid &&
+		uuidToString(owner) == uuidToString(squad.LeaderID) {
+		return
+	}
+
+	agent, err := h.Queries.GetAgent(ctx, squad.LeaderID)
+	if err != nil || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
+		return
+	}
+
+	// Idempotency: check the CHILD issue for pending tasks.
+	hasPending, err := h.Queries.HasPendingTaskForIssueAndAgent(ctx, db.HasPendingTaskForIssueAndAgentParams{
+		IssueID: child.ID,
+		AgentID: squad.LeaderID,
+	})
+	if err != nil || hasPending {
+		return
+	}
+
+	// Leader task is enqueued on the CHILD issue.
+	if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, child, squad.LeaderID, triggerCommentID); err != nil {
+		slog.Warn("child in_review: enqueue review squad leader task failed",
+			"error", err,
+			"child_id", uuidToString(child.ID),
+			"squad_id", uuidToString(squad.ID),
+			"leader_id", uuidToString(squad.LeaderID))
+	}
+}
+
 // effectiveChildAgentOwner returns the agent identity that effectively
-// "owns" the child issue from the perspective of the child-done trigger:
-//
-//   - child agent assignee → that agent
-//   - child squad assignee → that squad's leader (the agent that would
-//     actually act on a leader task and is the entry point for any squad
-//     work; a shared leader across two squads is the loop vector the
-//     callers above defend against)
-//   - anything else (member assignee, no assignee, missing squad row) →
-//     invalid UUID, signalling "no shared owner to compare against"
-//
-// Callers compare this against the agent they are about to trigger; equality
-// means we'd be enqueueing the same agent that just finished the child,
-// which is the loop case.
+// "owns" the child issue from the perspective of the child-done trigger.
 func (h *Handler) effectiveChildAgentOwner(ctx context.Context, child db.Issue) pgtype.UUID {
 	if !child.AssigneeType.Valid || !child.AssigneeID.Valid {
 		return pgtype.UUID{}

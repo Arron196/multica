@@ -74,9 +74,7 @@ func updateChildStatus(t *testing.T, childID, status string) {
 }
 
 // countSystemCommentsOn returns the number of platform-generated comments on
-// the given issue. The schema CHECK was widened in migration 107 to allow
-// author_type='system'; this query is the canary that the migration applied
-// and the helper inserts with the right author identity.
+// the given issue.
 func countSystemCommentsOn(t *testing.T, issueID string) int {
 	t.Helper()
 	var n int
@@ -104,15 +102,7 @@ func systemCommentOn(t *testing.T, issueID string) (content, authorIDStr string,
 	return
 }
 
-// TestChildDoneNotifiesParent — the happy path for an unassigned parent. A
-// child transitioning from a non-done status into `done` while its parent is
-// open must produce exactly one top-level platform-generated comment on the
-// parent. The comment must reference the child by its workspace-specific
-// identifier (NOT a hardcoded `MUL-` prefix — that was the bug PR #2918
-// review called out). When the parent has no assignee, the body must NOT
-// carry any agent/member/squad mention either; the assignee-mention is the
-// only mention we ever inject (see MUL-2538 Option C — covered separately
-// in TestChildDoneMentionsParentAssignee_* below).
+// TestChildDoneNotifiesParent — the happy path for an unassigned parent.
 func TestChildDoneNotifiesParent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -132,18 +122,12 @@ func TestChildDoneNotifiesParent(t *testing.T) {
 	if authorID != "00000000-0000-0000-0000-000000000000" {
 		t.Errorf("system comment author_id should be the zero UUID sentinel, got %q", authorID)
 	}
-
-	// Identifier substring must use the real workspace prefix (HAN-, seeded
-	// in TestMain), never MUL-.
 	if !strings.Contains(content, fx.child.Identifier) {
 		t.Errorf("expected comment to contain child identifier %q, got: %s", fx.child.Identifier, content)
 	}
 	if strings.Contains(content, "MUL-") {
 		t.Errorf("comment must not hardcode MUL- prefix, got: %s", content)
 	}
-
-	// The comment must contain the safe issue mention. With no parent
-	// assignee, none of the routing mentions should appear either.
 	if !strings.Contains(content, "mention://issue/"+fx.child.ID) {
 		t.Errorf("expected mention://issue/<child-id> link in comment, got: %s", content)
 	}
@@ -155,9 +139,7 @@ func TestChildDoneNotifiesParent(t *testing.T) {
 }
 
 // TestChildDoneNotificationIsIdempotent — re-saving an already-done child
-// must NOT fire a second notification. UpdateIssue is called with the same
-// status='done' twice; only the first call is a transition and should
-// produce a comment.
+// must NOT fire a second notification.
 func TestChildDoneNotificationIsIdempotent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -166,7 +148,6 @@ func TestChildDoneNotificationIsIdempotent(t *testing.T) {
 		t.Fatalf("after first done: expected 1 comment, got %d", got)
 	}
 
-	// Second save of done — should be a no-op transition.
 	updateChildStatus(t, fx.child.ID, "done")
 	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
 		t.Fatalf("after second done: expected still 1 comment (idempotent), got %d", got)
@@ -174,8 +155,7 @@ func TestChildDoneNotificationIsIdempotent(t *testing.T) {
 }
 
 // TestChildReopenAndDoneFiresAgain — done → in_progress → done IS a real
-// new completion event and should produce a second notification. This
-// captures the "reopen + done counts as a new event" line from MUL-2538.
+// new completion event and should produce a second notification.
 func TestChildReopenAndDoneFiresAgain(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -230,10 +210,6 @@ func TestChildDoneSkippedWhenNoParent(t *testing.T) {
 		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, orphan.ID)
 	})
 
-	// Sanity baseline — there should be zero system comments anywhere in
-	// the workspace attributable to this orphan transition. We can only
-	// check that the orphan didn't somehow get one itself, but combined
-	// with the no-parent code path returning early, that is sufficient.
 	updateChildStatus(t, orphan.ID, "done")
 
 	if got := countSystemCommentsOn(t, orphan.ID); got != 0 {
@@ -242,10 +218,7 @@ func TestChildDoneSkippedWhenNoParent(t *testing.T) {
 }
 
 // setIssueAssigneeDirect bypasses UpdateIssue (and its assignment trigger
-// side effects) by writing to the assignee columns directly. The child-done
-// notification helper reads the parent row through GetIssue at fire time,
-// so a direct UPDATE is enough to drive the dispatch under each assignee
-// type without queuing a parallel agent task at setup.
+// side effects) by writing to the assignee columns directly.
 func setIssueAssigneeDirect(t *testing.T, issueID, assigneeType, assigneeID string) {
 	t.Helper()
 	if _, err := testPool.Exec(context.Background(),
@@ -259,7 +232,7 @@ func setIssueAssigneeDirect(t *testing.T, issueID, assigneeType, assigneeID stri
 func parentSystemCommentContent(t *testing.T, issueID string) string {
 	t.Helper()
 	if got := countSystemCommentsOn(t, issueID); got != 1 {
-		t.Fatalf("expected exactly 1 system comment on parent, got %d", got)
+		t.Fatalf("expected exactly 1 system comment on %s, got %d", issueID, got)
 	}
 	content, _, _, _ := systemCommentOn(t, issueID)
 	return content
@@ -293,11 +266,7 @@ func countInboxItems(t *testing.T, recipientUserID, issueID string) int {
 }
 
 // TestChildDoneMentionsParentAssignee_Agent verifies the MUL-2538 Option C
-// happy path for an agent parent assignee: the system comment carries a
-// `mention://agent/<id>` link AND a real mention-style task is enqueued on
-// the parent. The trigger fires through TaskService.EnqueueTaskForMention,
-// so the dedupe + readiness checks match the @-mention path users already
-// rely on.
+// happy path for an agent parent assignee.
 func TestChildDoneMentionsParentAssignee_Agent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -326,16 +295,7 @@ func TestChildDoneMentionsParentAssignee_Agent(t *testing.T) {
 	}
 }
 
-// TestChildDoneSkippedWhenParentMember verifies the MUL-2538 follow-up: a
-// human parent assignee should NOT receive the platform-generated system
-// comment at all. Humans read their own timeline manually; the automated
-// notification is pure noise and skipping it also removes the question of
-// whether to mention/inbox-row the member.
-//
-// The assignee row uses `user_id` (NOT `member.id`) — that is the
-// production invariant validated by validateAssigneePair for member
-// assignees (see server/internal/handler/issue.go), so the fixture must
-// match or it would be exercising a state that cannot occur for real.
+// TestChildDoneSkippedWhenParentMember verifies the MUL-2538 follow-up.
 func TestChildDoneSkippedWhenParentMember(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -362,10 +322,7 @@ func TestChildDoneSkippedWhenParentMember(t *testing.T) {
 	}
 }
 
-// TestChildDoneMentionsParentAssignee_Squad verifies the squad branch: the
-// system comment carries a `mention://squad/<id>` link and the squad
-// leader receives a leader-role task. Reuses the squad fixture helper from
-// squad_comment_trigger_test.go.
+// TestChildDoneMentionsParentAssignee_Squad verifies the squad branch.
 func TestChildDoneMentionsParentAssignee_Squad(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	sq := newSquadCommentTriggerFixture(t)
@@ -390,9 +347,7 @@ func TestChildDoneMentionsParentAssignee_Squad(t *testing.T) {
 
 // TestChildDoneSelfTriggerGuard_SameAgent — when the parent assignee is
 // the same agent that owns the child, the comment still records the
-// completion (so the timeline tells the full story) but no new task is
-// enqueued. Without this guard the agent immediately re-runs on the
-// parent and can post another child, looping.
+// completion but no new task is enqueued.
 func TestChildDoneSelfTriggerGuard_SameAgent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -403,9 +358,6 @@ func TestChildDoneSelfTriggerGuard_SameAgent(t *testing.T) {
 	).Scan(&agentID); err != nil {
 		t.Fatalf("locate test agent: %v", err)
 	}
-	// Both child and parent assigned to the same agent. Setting the child
-	// assignee via direct SQL avoids the assignment-trigger side effect
-	// that would otherwise queue an unrelated task on the child.
 	setIssueAssigneeDirect(t, fx.parent.ID, "agent", agentID)
 	setIssueAssigneeDirect(t, fx.child.ID, "agent", agentID)
 	t.Cleanup(func() {
@@ -416,9 +368,6 @@ func TestChildDoneSelfTriggerGuard_SameAgent(t *testing.T) {
 
 	updateChildStatus(t, fx.child.ID, "done")
 
-	// The comment should still be created (the human user reading the
-	// timeline still benefits from seeing that the child finished). The
-	// task enqueue is what gets skipped.
 	content := parentSystemCommentContent(t, fx.parent.ID)
 	if !strings.Contains(content, "mention://agent/"+agentID) {
 		t.Errorf("expected parent-assignee mention in system comment, got: %s", content)
@@ -428,18 +377,13 @@ func TestChildDoneSelfTriggerGuard_SameAgent(t *testing.T) {
 	}
 }
 
-// TestChildDoneSelfTriggerGuard_AgentParentSquadChildSameLeader — the
-// cross-type loop case Elon called out. Parent is assigned to agent A
-// directly; child is assigned to a squad whose leader is also agent A.
-// Without `effectiveChildAgentOwner`, the parent-agent path only checked
-// the child's direct assignee and would happily enqueue agent A on the
-// parent, restarting the loop through the squad. The system comment is
-// still created (timeline parity); only the task enqueue is suppressed.
+// TestChildDoneSelfTriggerGuard_AgentParentSquadChildSameLeader —
+// parent assigned to agent A, child assigned to a squad whose leader is
+// also agent A → task enqueue suppressed.
 func TestChildDoneSelfTriggerGuard_AgentParentSquadChildSameLeader(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	sq := newSquadCommentTriggerFixture(t)
 
-	// Parent agent == squad leader, child assigned to the squad.
 	setIssueAssigneeDirect(t, fx.parent.ID, "agent", sq.LeaderID)
 	setIssueAssigneeDirect(t, fx.child.ID, "squad", sq.SquadID)
 	t.Cleanup(func() {
@@ -459,17 +403,13 @@ func TestChildDoneSelfTriggerGuard_AgentParentSquadChildSameLeader(t *testing.T)
 	}
 }
 
-// TestChildDoneSelfTriggerGuard_SquadParentDifferentSquadSameLeader — the
-// cross-squad shared-leader loop. Parent is squad A, child is squad B,
-// both squads have the same leader agent. The previous guard only blocked
-// `parent.squad == child.squad`, so two distinct squads sharing a leader
-// would still wake the same agent. effectiveChildAgentOwner reduces both
-// sides to "leader agent" and blocks the enqueue.
+// TestChildDoneSelfTriggerGuard_SquadParentDifferentSquadSameLeader —
+// parent is squad A, child is squad B, both share the same leader → task
+// enqueue suppressed.
 func TestChildDoneSelfTriggerGuard_SquadParentDifferentSquadSameLeader(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	parentSquad := newSquadCommentTriggerFixture(t)
 
-	// Spin up a SECOND squad that reuses the same leader as parentSquad.
 	ctx := context.Background()
 	var childSquadID string
 	if err := testPool.QueryRow(ctx, `
@@ -504,20 +444,21 @@ func TestChildDoneSelfTriggerGuard_SquadParentDifferentSquadSameLeader(t *testin
 }
 
 // ---------------------------------------------------------------------------
-// in_review path tests — mirror every done-path test above to ensure the
-// in_review transition is exercised with the same rigour.
+// in_review path tests — comment goes to CHILD issue, no parent-terminal
+// guard, no member skip.
 // ---------------------------------------------------------------------------
 
-// TestChildInReviewNotifiesParent — the happy path for an unassigned parent.
+// TestChildInReviewNotifiesParent — the happy path: comment on the CHILD.
 func TestChildInReviewNotifiesParent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
-		t.Fatalf("expected exactly 1 system comment on parent, got %d", got)
+	// Comment is on the CHILD issue, not the parent.
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
+		t.Fatalf("expected exactly 1 system comment on child, got %d", got)
 	}
-	content, authorID, parentNull, typeStr := systemCommentOn(t, fx.parent.ID)
+	content, authorID, parentNull, typeStr := systemCommentOn(t, fx.child.ID)
 
 	if !parentNull {
 		t.Errorf("system comment must be top-level (parent_id IS NULL)")
@@ -540,6 +481,7 @@ func TestChildInReviewNotifiesParent(t *testing.T) {
 	if !strings.Contains(content, "is now in review") {
 		t.Errorf("expected 'is now in review' in comment, got: %s", content)
 	}
+	// No assignee on parent → no mention links.
 	for _, banned := range []string{"mention://agent/", "mention://member/", "mention://squad/"} {
 		if strings.Contains(content, banned) {
 			t.Errorf("parent has no assignee but comment included %q mention, got: %s", banned, content)
@@ -553,31 +495,35 @@ func TestChildInReviewNotificationIsIdempotent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
 	updateChildStatus(t, fx.child.ID, "in_review")
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
-		t.Fatalf("after first in_review: expected 1 comment, got %d", got)
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
+		t.Fatalf("after first in_review: expected 1 comment on child, got %d", got)
 	}
 
 	updateChildStatus(t, fx.child.ID, "in_review")
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
 		t.Fatalf("after second in_review: expected still 1 comment (idempotent), got %d", got)
 	}
 }
 
-// TestChildInReviewAndDoneFiresAgain — in_review → done IS a real new
-// completion event and should produce a second notification.
+// TestChildInReviewAndDoneFiresAgain — in_review → done fires the done
+// notification on the parent as well.
 func TestChildInReviewAndDoneFiresAgain(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 	updateChildStatus(t, fx.child.ID, "done")
 
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 2 {
-		t.Fatalf("expected 2 system comments after in_review→done cycle, got %d", got)
+	// in_review comment is on the child, done comment is on the parent.
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
+		t.Fatalf("expected 1 system comment on child (in_review), got %d", got)
+	}
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
+		t.Fatalf("expected 1 system comment on parent (done), got %d", got)
 	}
 }
 
 // TestChildInReviewCommentDiffersFromDone — the system comment body must
-// distinguish between the two target statuses.
+// distinguish between the two target statuses, and land on different issues.
 func TestChildInReviewCommentDiffersFromDone(t *testing.T) {
 	fx1 := newChildDoneFixture(t, "in_progress")
 	updateChildStatus(t, fx1.child.ID, "done")
@@ -585,7 +531,7 @@ func TestChildInReviewCommentDiffersFromDone(t *testing.T) {
 
 	fx2 := newChildDoneFixture(t, "in_progress")
 	updateChildStatus(t, fx2.child.ID, "in_review")
-	reviewContent := parentSystemCommentContent(t, fx2.parent.ID)
+	reviewContent := parentSystemCommentContent(t, fx2.child.ID)
 
 	if doneContent == reviewContent {
 		t.Errorf("done and in_review comments should differ, both are: %s", doneContent)
@@ -598,25 +544,29 @@ func TestChildInReviewCommentDiffersFromDone(t *testing.T) {
 	}
 }
 
-// TestChildInReviewSkippedWhenParentDone — parent at terminal status → skip.
-func TestChildInReviewSkippedWhenParentDone(t *testing.T) {
+// TestChildInReviewNotSkippedWhenParentDone — in_review path does NOT
+// check parent terminal status; notification still fires on the child.
+func TestChildInReviewNotSkippedWhenParentDone(t *testing.T) {
 	fx := newChildDoneFixture(t, "done")
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 0 {
-		t.Errorf("parent at 'done' should not receive notification, got %d comments", got)
+	// Comment fires on the child despite parent being done.
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
+		t.Errorf("expected 1 system comment on child even when parent is done, got %d", got)
 	}
 }
 
-// TestChildInReviewSkippedWhenParentCancelled — parent cancelled → skip.
-func TestChildInReviewSkippedWhenParentCancelled(t *testing.T) {
+// TestChildInReviewNotSkippedWhenParentCancelled — in_review path does NOT
+// check parent terminal status; notification still fires on the child.
+func TestChildInReviewNotSkippedWhenParentCancelled(t *testing.T) {
 	fx := newChildDoneFixture(t, "cancelled")
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 0 {
-		t.Errorf("parent at 'cancelled' should not receive notification, got %d comments", got)
+	// Comment fires on the child despite parent being cancelled.
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
+		t.Errorf("expected 1 system comment on child even when parent is cancelled, got %d", got)
 	}
 }
 
@@ -646,7 +596,7 @@ func TestChildInReviewSkippedWhenNoParent(t *testing.T) {
 }
 
 // TestChildInReviewMentionsParentAssignee_Agent — agent parent assignee
-// receives a mention link and a pending task.
+// receives a mention link and a pending task on the CHILD issue.
 func TestChildInReviewMentionsParentAssignee_Agent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -660,23 +610,26 @@ func TestChildInReviewMentionsParentAssignee_Agent(t *testing.T) {
 	setIssueAssigneeDirect(t, fx.parent.ID, "agent", agentID)
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(),
-			`DELETE FROM agent_task_queue WHERE issue_id = $1`, fx.parent.ID)
+			`DELETE FROM agent_task_queue WHERE issue_id IN ($1, $2)`, fx.parent.ID, fx.child.ID)
 	})
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	content := parentSystemCommentContent(t, fx.parent.ID)
+	// Comment is on the CHILD.
+	content := parentSystemCommentContent(t, fx.child.ID)
 	wantMention := "mention://agent/" + agentID
 	if !strings.Contains(content, wantMention) {
 		t.Errorf("expected %q in system comment, got: %s", wantMention, content)
 	}
-	if got := countPendingTasksForAgent(t, fx.parent.ID, agentID); got != 1 {
-		t.Errorf("expected 1 pending task for parent agent, got %d", got)
+	// Task is on the CHILD.
+	if got := countPendingTasksForAgent(t, fx.child.ID, agentID); got != 1 {
+		t.Errorf("expected 1 pending task for agent on child, got %d", got)
 	}
 }
 
 // TestChildInReviewMentionsParentAssignee_Squad — squad parent assignee
-// receives a squad mention link and the leader gets a pending task.
+// receives a squad mention link and the leader gets a pending task on the
+// CHILD issue.
 func TestChildInReviewMentionsParentAssignee_Squad(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	sq := newSquadCommentTriggerFixture(t)
@@ -684,24 +637,26 @@ func TestChildInReviewMentionsParentAssignee_Squad(t *testing.T) {
 	setIssueAssigneeDirect(t, fx.parent.ID, "squad", sq.SquadID)
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(),
-			`DELETE FROM agent_task_queue WHERE issue_id = $1`, fx.parent.ID)
+			`DELETE FROM agent_task_queue WHERE issue_id IN ($1, $2)`, fx.parent.ID, fx.child.ID)
 	})
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	content := parentSystemCommentContent(t, fx.parent.ID)
+	// Comment is on the CHILD.
+	content := parentSystemCommentContent(t, fx.child.ID)
 	wantMention := "mention://squad/" + sq.SquadID
 	if !strings.Contains(content, wantMention) {
 		t.Errorf("expected %q in system comment, got: %s", wantMention, content)
 	}
-	if got := countPendingTasksForAgent(t, fx.parent.ID, sq.LeaderID); got != 1 {
-		t.Errorf("expected 1 pending leader task for parent squad, got %d", got)
+	// Leader task is on the CHILD.
+	if got := countPendingTasksForAgent(t, fx.child.ID, sq.LeaderID); got != 1 {
+		t.Errorf("expected 1 pending leader task on child, got %d", got)
 	}
 }
 
-// TestChildInReviewSkippedWhenParentMember — human parent assignee should
-// NOT receive a system comment or inbox row.
-func TestChildInReviewSkippedWhenParentMember(t *testing.T) {
+// TestChildInReviewNotSkippedWhenParentMember — in_review path does NOT
+// skip member assignees; the comment fires on the child.
+func TestChildInReviewNotSkippedWhenParentMember(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
 	var userID string
@@ -714,21 +669,19 @@ func TestChildInReviewSkippedWhenParentMember(t *testing.T) {
 	setIssueAssigneeDirect(t, fx.parent.ID, "member", userID)
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(),
-			`DELETE FROM inbox_item WHERE issue_id = $1`, fx.parent.ID)
+			`DELETE FROM agent_task_queue WHERE issue_id = $1`, fx.child.ID)
 	})
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	if got := countSystemCommentsOn(t, fx.parent.ID); got != 0 {
-		t.Errorf("parent with member assignee should not receive a system comment, got %d", got)
-	}
-	if got := countInboxItems(t, userID, fx.parent.ID); got != 0 {
-		t.Errorf("parent with member assignee should not receive an inbox row, got %d", got)
+	// Comment fires on the child despite parent being member-assigned.
+	if got := countSystemCommentsOn(t, fx.child.ID); got != 1 {
+		t.Errorf("expected 1 system comment on child even when parent has member assignee, got %d", got)
 	}
 }
 
 // TestChildInReviewSelfTriggerGuard_SameAgent — same agent on both child
-// and parent → comment created but task enqueue suppressed.
+// and parent → comment created on child but task enqueue suppressed.
 func TestChildInReviewSelfTriggerGuard_SameAgent(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 
@@ -749,18 +702,18 @@ func TestChildInReviewSelfTriggerGuard_SameAgent(t *testing.T) {
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	content := parentSystemCommentContent(t, fx.parent.ID)
+	content := parentSystemCommentContent(t, fx.child.ID)
 	if !strings.Contains(content, "mention://agent/"+agentID) {
 		t.Errorf("expected parent-assignee mention in system comment, got: %s", content)
 	}
-	if got := countPendingTasksForAgent(t, fx.parent.ID, agentID); got != 0 {
-		t.Errorf("expected 0 pending tasks on parent (self-trigger guard), got %d", got)
+	if got := countPendingTasksForAgent(t, fx.child.ID, agentID); got != 0 {
+		t.Errorf("expected 0 pending tasks on child (self-trigger guard), got %d", got)
 	}
 }
 
 // TestChildInReviewSelfTriggerGuard_AgentParentSquadChildSameLeader —
 // parent assigned to agent A, child assigned to a squad whose leader is
-// also agent A → task enqueue suppressed.
+// also agent A → task enqueue suppressed on child.
 func TestChildInReviewSelfTriggerGuard_AgentParentSquadChildSameLeader(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	sq := newSquadCommentTriggerFixture(t)
@@ -775,18 +728,18 @@ func TestChildInReviewSelfTriggerGuard_AgentParentSquadChildSameLeader(t *testin
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	content := parentSystemCommentContent(t, fx.parent.ID)
+	content := parentSystemCommentContent(t, fx.child.ID)
 	if !strings.Contains(content, "mention://agent/"+sq.LeaderID) {
 		t.Errorf("expected parent-agent mention in system comment, got: %s", content)
 	}
-	if got := countPendingTasksForAgent(t, fx.parent.ID, sq.LeaderID); got != 0 {
-		t.Errorf("expected 0 pending tasks on parent (shared-leader guard), got %d", got)
+	if got := countPendingTasksForAgent(t, fx.child.ID, sq.LeaderID); got != 0 {
+		t.Errorf("expected 0 pending tasks on child (shared-leader guard), got %d", got)
 	}
 }
 
 // TestChildInReviewSelfTriggerGuard_SquadParentDifferentSquadSameLeader —
 // parent is squad A, child is squad B, both share the same leader → task
-// enqueue suppressed.
+// enqueue suppressed on child.
 func TestChildInReviewSelfTriggerGuard_SquadParentDifferentSquadSameLeader(t *testing.T) {
 	fx := newChildDoneFixture(t, "in_progress")
 	parentSquad := newSquadCommentTriggerFixture(t)
@@ -815,11 +768,11 @@ func TestChildInReviewSelfTriggerGuard_SquadParentDifferentSquadSameLeader(t *te
 
 	updateChildStatus(t, fx.child.ID, "in_review")
 
-	content := parentSystemCommentContent(t, fx.parent.ID)
+	content := parentSystemCommentContent(t, fx.child.ID)
 	if !strings.Contains(content, "mention://squad/"+parentSquad.SquadID) {
 		t.Errorf("expected parent-squad mention in system comment, got: %s", content)
 	}
-	if got := countPendingTasksForAgent(t, fx.parent.ID, parentSquad.LeaderID); got != 0 {
-		t.Errorf("expected 0 pending leader tasks on parent (cross-squad shared-leader guard), got %d", got)
+	if got := countPendingTasksForAgent(t, fx.child.ID, parentSquad.LeaderID); got != 0 {
+		t.Errorf("expected 0 pending leader tasks on child (cross-squad shared-leader guard), got %d", got)
 	}
 }
