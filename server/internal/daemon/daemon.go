@@ -2576,6 +2576,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		})
 	}
 
+	// Extract worktree changes for completed tasks (best-effort, non-blocking).
+	var worktreeChanges execenv.WorktreeChanges
+	if env.WorkDir != "" {
+		worktreeChanges = execenv.ExtractWorktreeChanges(env.WorkDir)
+	}
+
 	switch result.Status {
 	case "completed":
 		if result.Output == "" {
@@ -2585,12 +2591,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// a normal completion so the task is not incorrectly marked as
 			// blocked.
 			return TaskResult{
-				Status:    "completed",
-				Comment:   "",
-				SessionID: result.SessionID,
-				WorkDir:   env.WorkDir,
-				EnvRoot:   env.RootDir,
-				Usage:     usageEntries,
+				Status:       "completed",
+				Comment:      "",
+				SessionID:    result.SessionID,
+				WorkDir:      env.WorkDir,
+				EnvRoot:      env.RootDir,
+				Usage:        usageEntries,
+				ChangedFiles: worktreeChanges.ChangedFiles,
+				DiffStat:     worktreeChanges.DiffStat,
 			}, nil
 		}
 		// Detect "poisoned" terminal output: the agent didn't reach a real
@@ -2615,12 +2623,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			}, nil
 		}
 		return TaskResult{
-			Status:    "completed",
-			Comment:   result.Output,
-			SessionID: result.SessionID,
-			WorkDir:   env.WorkDir,
-			EnvRoot:   env.RootDir,
-			Usage:     usageEntries,
+			Status:       "completed",
+			Comment:      result.Output,
+			SessionID:    result.SessionID,
+			WorkDir:      env.WorkDir,
+			EnvRoot:      env.RootDir,
+			Usage:        usageEntries,
+			ChangedFiles: worktreeChanges.ChangedFiles,
+			DiffStat:     worktreeChanges.DiffStat,
 		}, nil
 	case "timeout":
 		// Surface session_id/work_dir so the chat resume pointer is kept

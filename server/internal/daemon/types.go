@@ -135,4 +135,6 @@ type TaskResult struct {
 	EnvRoot       string           `json:"-"`                    // env root dir for writing GC metadata (not sent to server)
 	FailureReason string           `json:"-"`                    // classifier forwarded to FailTask on the blocked path; empty falls back to 'agent_error'
 	Usage         []TaskUsageEntry `json:"usage,omitempty"`      // per-model token usage
+	ChangedFiles  []string         `json:"changed_files,omitempty"` // files changed by the agent in this task
+	DiffStat      string           `json:"diff_stat,omitempty"`    // git diff --stat output
 }
