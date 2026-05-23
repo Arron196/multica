@@ -12,17 +12,17 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-// notifyParentOfChildDone posts a top-level system comment on the parent
-// issue when a child issue transitions from non-done into done. This replaces
-// the agent-prompt rule that previously made child agents post the
-// notification themselves (PR #2918 user feedback — the agent rule caused
+// notifyParentOfChildStatusChange posts a top-level system comment on the
+// parent issue when a child issue transitions into `done` or `in_review`.
+// This replaces the agent-prompt rule that previously made child agents post
+// the notification themselves (PR #2918 user feedback — the agent rule caused
 // self-mention loops, planner ping-pong, and accidental `MUL-` prefix
 // hardcoding because the agent did not always know the workspace prefix).
 //
 // Guards on whether the comment fires at all:
-//   - prev.Status must not already be "done" (idempotent — repeat saves of
-//     done do not re-fire; only the transition fires)
-//   - issue.Status must be "done"
+//   - prev.Status must not already equal issue.Status (idempotent — repeat
+//     saves of the same status do not re-fire; only the transition fires)
+//   - issue.Status must be "done" or "in_review"
 //   - issue.ParentIssueID must be set
 //   - parent must not be "done" or "cancelled" — the parent is already
 //     closed and a notification has no follow-up to drive
@@ -48,16 +48,16 @@ import (
 // Errors are logged at warn level and swallowed: this is a best-effort
 // notification on the side of a successful status update; failing it must
 // not roll back the user's status change.
-func (h *Handler) notifyParentOfChildDone(ctx context.Context, prev, issue db.Issue) {
+func (h *Handler) notifyParentOfChildStatusChange(ctx context.Context, prev, issue db.Issue) {
 	if !issue.ParentIssueID.Valid {
 		return
 	}
-	if prev.Status == "done" || issue.Status != "done" {
+	if prev.Status == issue.Status || (issue.Status != "done" && issue.Status != "in_review") {
 		return
 	}
 	parent, err := h.Queries.GetIssue(ctx, issue.ParentIssueID)
 	if err != nil {
-		slog.Warn("child done: failed to load parent",
+		slog.Warn("child status change: failed to load parent",
 			"error", err,
 			"child_id", uuidToString(issue.ID),
 			"parent_id", uuidToString(issue.ParentIssueID))
@@ -83,10 +83,19 @@ func (h *Handler) notifyParentOfChildDone(ctx context.Context, prev, issue db.Is
 	// agent the workspace lost track of, etc.).
 	mentionPrefix := h.buildParentAssigneeMention(ctx, parent)
 
-	content := fmt.Sprintf(
-		"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is done. Confirm whether to advance the next step on this parent (and promote any waiting `backlog` sub-issues).",
-		mentionPrefix, identifier, childID, title,
-	)
+	var content string
+	switch issue.Status {
+	case "in_review":
+		content = fmt.Sprintf(
+			"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is now in review. Coordinate code review and approve or request changes.",
+			mentionPrefix, identifier, childID, title,
+		)
+	default: // "done"
+		content = fmt.Sprintf(
+			"%sSub-issue [%s](mention://issue/%s) — \"%s\" — is done. Confirm whether to advance the next step on this parent (and promote any waiting `backlog` sub-issues).",
+			mentionPrefix, identifier, childID, title,
+		)
+	}
 
 	// author_type='system', author_id=zero UUID. The zero UUID is a valid 16
 	// byte value and the column is NOT NULL; frontend code should branch on
@@ -101,7 +110,7 @@ func (h *Handler) notifyParentOfChildDone(ctx context.Context, prev, issue db.Is
 		ParentID:    pgtype.UUID{Valid: false},
 	})
 	if err != nil {
-		slog.Warn("child done: create system comment failed",
+		slog.Warn("child status change: create system comment failed",
 			"error", err,
 			"child_id", childID,
 			"parent_id", uuidToString(parent.ID))
@@ -202,7 +211,7 @@ func sanitizeMentionLabel(name string) string {
 // dispatchParentAssigneeTrigger fires the explicit side effect that pairs
 // with the @mention link in the system comment body — an agent task for
 // agent or squad-leader assignees. Member assignees never reach this code
-// path; notifyParentOfChildDone skips them outright. The generic comment
+// path; notifyParentOfChildStatusChange skips them outright. The generic comment
 // listener is intentionally bypassed (it short-circuits on
 // author_type='system'), so this is the single place where the platform
 // applies loop and idempotency guards for the child-done notification.
@@ -252,7 +261,7 @@ func (h *Handler) dispatchParentAssigneeTrigger(ctx context.Context, parent, chi
 
 // triggerChildDoneAgent enqueues a mention-style task for the parent's
 // agent assignee, applying the self-trigger guard documented on
-// dispatchParentAssigneeTrigger.
+// dispatchParentAssigneeTrigger. Used for both done and in_review transitions.
 func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent, child db.Issue, triggerCommentID pgtype.UUID) {
 	if owner := h.effectiveChildAgentOwner(ctx, child); owner.Valid &&
 		uuidToString(owner) == uuidToString(parent.AssigneeID) {
@@ -276,7 +285,7 @@ func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent, child db.Is
 	}
 
 	if _, err := h.TaskService.EnqueueTaskForMention(ctx, parent, parent.AssigneeID, triggerCommentID); err != nil {
-		slog.Warn("child done: enqueue parent agent task failed",
+		slog.Warn("child status change: enqueue parent agent task failed",
 			"error", err,
 			"parent_id", uuidToString(parent.ID),
 			"agent_id", uuidToString(parent.AssigneeID))
@@ -326,7 +335,7 @@ func (h *Handler) triggerChildDoneSquad(ctx context.Context, parent, child db.Is
 	}
 
 	if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, parent, squad.LeaderID, triggerCommentID); err != nil {
-		slog.Warn("child done: enqueue parent squad leader task failed",
+		slog.Warn("child status change: enqueue parent squad leader task failed",
 			"error", err,
 			"parent_id", uuidToString(parent.ID),
 			"squad_id", uuidToString(squad.ID),

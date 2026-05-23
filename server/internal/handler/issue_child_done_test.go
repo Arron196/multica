@@ -502,3 +502,324 @@ func TestChildDoneSelfTriggerGuard_SquadParentDifferentSquadSameLeader(t *testin
 		t.Errorf("expected 0 pending leader tasks on parent (cross-squad shared-leader guard), got %d", got)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// in_review path tests — mirror every done-path test above to ensure the
+// in_review transition is exercised with the same rigour.
+// ---------------------------------------------------------------------------
+
+// TestChildInReviewNotifiesParent — the happy path for an unassigned parent.
+func TestChildInReviewNotifiesParent(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
+		t.Fatalf("expected exactly 1 system comment on parent, got %d", got)
+	}
+	content, authorID, parentNull, typeStr := systemCommentOn(t, fx.parent.ID)
+
+	if !parentNull {
+		t.Errorf("system comment must be top-level (parent_id IS NULL)")
+	}
+	if typeStr != "system" {
+		t.Errorf("system comment type should be 'system', got %q", typeStr)
+	}
+	if authorID != "00000000-0000-0000-0000-000000000000" {
+		t.Errorf("system comment author_id should be the zero UUID sentinel, got %q", authorID)
+	}
+	if !strings.Contains(content, fx.child.Identifier) {
+		t.Errorf("expected comment to contain child identifier %q, got: %s", fx.child.Identifier, content)
+	}
+	if strings.Contains(content, "MUL-") {
+		t.Errorf("comment must not hardcode MUL- prefix, got: %s", content)
+	}
+	if !strings.Contains(content, "mention://issue/"+fx.child.ID) {
+		t.Errorf("expected mention://issue/<child-id> link in comment, got: %s", content)
+	}
+	if !strings.Contains(content, "is now in review") {
+		t.Errorf("expected 'is now in review' in comment, got: %s", content)
+	}
+	for _, banned := range []string{"mention://agent/", "mention://member/", "mention://squad/"} {
+		if strings.Contains(content, banned) {
+			t.Errorf("parent has no assignee but comment included %q mention, got: %s", banned, content)
+		}
+	}
+}
+
+// TestChildInReviewNotificationIsIdempotent — re-saving an already in_review
+// child must NOT fire a second notification.
+func TestChildInReviewNotificationIsIdempotent(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
+		t.Fatalf("after first in_review: expected 1 comment, got %d", got)
+	}
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 1 {
+		t.Fatalf("after second in_review: expected still 1 comment (idempotent), got %d", got)
+	}
+}
+
+// TestChildInReviewAndDoneFiresAgain — in_review → done IS a real new
+// completion event and should produce a second notification.
+func TestChildInReviewAndDoneFiresAgain(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+	updateChildStatus(t, fx.child.ID, "done")
+
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 2 {
+		t.Fatalf("expected 2 system comments after in_review→done cycle, got %d", got)
+	}
+}
+
+// TestChildInReviewCommentDiffersFromDone — the system comment body must
+// distinguish between the two target statuses.
+func TestChildInReviewCommentDiffersFromDone(t *testing.T) {
+	fx1 := newChildDoneFixture(t, "in_progress")
+	updateChildStatus(t, fx1.child.ID, "done")
+	doneContent := parentSystemCommentContent(t, fx1.parent.ID)
+
+	fx2 := newChildDoneFixture(t, "in_progress")
+	updateChildStatus(t, fx2.child.ID, "in_review")
+	reviewContent := parentSystemCommentContent(t, fx2.parent.ID)
+
+	if doneContent == reviewContent {
+		t.Errorf("done and in_review comments should differ, both are: %s", doneContent)
+	}
+	if !strings.Contains(doneContent, "is done") {
+		t.Errorf("done comment should contain 'is done', got: %s", doneContent)
+	}
+	if !strings.Contains(reviewContent, "is now in review") {
+		t.Errorf("in_review comment should contain 'is now in review', got: %s", reviewContent)
+	}
+}
+
+// TestChildInReviewSkippedWhenParentDone — parent at terminal status → skip.
+func TestChildInReviewSkippedWhenParentDone(t *testing.T) {
+	fx := newChildDoneFixture(t, "done")
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 0 {
+		t.Errorf("parent at 'done' should not receive notification, got %d comments", got)
+	}
+}
+
+// TestChildInReviewSkippedWhenParentCancelled — parent cancelled → skip.
+func TestChildInReviewSkippedWhenParentCancelled(t *testing.T) {
+	fx := newChildDoneFixture(t, "cancelled")
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 0 {
+		t.Errorf("parent at 'cancelled' should not receive notification, got %d comments", got)
+	}
+}
+
+// TestChildInReviewSkippedWhenNoParent — an issue with no parent_issue_id
+// must not produce any system comment.
+func TestChildInReviewSkippedWhenNoParent(t *testing.T) {
+	w := httptest.NewRecorder()
+	req := newRequest("POST", "/api/issues?workspace_id="+testWorkspaceID, map[string]any{
+		"title":  "orphan child-in-review " + time.Now().Format(time.RFC3339Nano),
+		"status": "in_progress",
+	})
+	testHandler.CreateIssue(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create orphan: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var orphan IssueResponse
+	json.NewDecoder(w.Body).Decode(&orphan)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, orphan.ID)
+	})
+
+	updateChildStatus(t, orphan.ID, "in_review")
+
+	if got := countSystemCommentsOn(t, orphan.ID); got != 0 {
+		t.Errorf("orphan must not receive a self-notification, got %d system comments", got)
+	}
+}
+
+// TestChildInReviewMentionsParentAssignee_Agent — agent parent assignee
+// receives a mention link and a pending task.
+func TestChildInReviewMentionsParentAssignee_Agent(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+
+	var agentID string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT id FROM agent WHERE workspace_id = $1 AND name = $2`,
+		testWorkspaceID, "Handler Test Agent",
+	).Scan(&agentID); err != nil {
+		t.Fatalf("locate test agent: %v", err)
+	}
+	setIssueAssigneeDirect(t, fx.parent.ID, "agent", agentID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(),
+			`DELETE FROM agent_task_queue WHERE issue_id = $1`, fx.parent.ID)
+	})
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	content := parentSystemCommentContent(t, fx.parent.ID)
+	wantMention := "mention://agent/" + agentID
+	if !strings.Contains(content, wantMention) {
+		t.Errorf("expected %q in system comment, got: %s", wantMention, content)
+	}
+	if got := countPendingTasksForAgent(t, fx.parent.ID, agentID); got != 1 {
+		t.Errorf("expected 1 pending task for parent agent, got %d", got)
+	}
+}
+
+// TestChildInReviewMentionsParentAssignee_Squad — squad parent assignee
+// receives a squad mention link and the leader gets a pending task.
+func TestChildInReviewMentionsParentAssignee_Squad(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+	sq := newSquadCommentTriggerFixture(t)
+
+	setIssueAssigneeDirect(t, fx.parent.ID, "squad", sq.SquadID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(),
+			`DELETE FROM agent_task_queue WHERE issue_id = $1`, fx.parent.ID)
+	})
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	content := parentSystemCommentContent(t, fx.parent.ID)
+	wantMention := "mention://squad/" + sq.SquadID
+	if !strings.Contains(content, wantMention) {
+		t.Errorf("expected %q in system comment, got: %s", wantMention, content)
+	}
+	if got := countPendingTasksForAgent(t, fx.parent.ID, sq.LeaderID); got != 1 {
+		t.Errorf("expected 1 pending leader task for parent squad, got %d", got)
+	}
+}
+
+// TestChildInReviewSkippedWhenParentMember — human parent assignee should
+// NOT receive a system comment or inbox row.
+func TestChildInReviewSkippedWhenParentMember(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+
+	var userID string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT user_id FROM member WHERE workspace_id = $1 LIMIT 1`,
+		testWorkspaceID,
+	).Scan(&userID); err != nil {
+		t.Fatalf("locate workspace member: %v", err)
+	}
+	setIssueAssigneeDirect(t, fx.parent.ID, "member", userID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(),
+			`DELETE FROM inbox_item WHERE issue_id = $1`, fx.parent.ID)
+	})
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	if got := countSystemCommentsOn(t, fx.parent.ID); got != 0 {
+		t.Errorf("parent with member assignee should not receive a system comment, got %d", got)
+	}
+	if got := countInboxItems(t, userID, fx.parent.ID); got != 0 {
+		t.Errorf("parent with member assignee should not receive an inbox row, got %d", got)
+	}
+}
+
+// TestChildInReviewSelfTriggerGuard_SameAgent — same agent on both child
+// and parent → comment created but task enqueue suppressed.
+func TestChildInReviewSelfTriggerGuard_SameAgent(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+
+	var agentID string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT id FROM agent WHERE workspace_id = $1 AND name = $2`,
+		testWorkspaceID, "Handler Test Agent",
+	).Scan(&agentID); err != nil {
+		t.Fatalf("locate test agent: %v", err)
+	}
+	setIssueAssigneeDirect(t, fx.parent.ID, "agent", agentID)
+	setIssueAssigneeDirect(t, fx.child.ID, "agent", agentID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(),
+			`DELETE FROM agent_task_queue WHERE issue_id IN ($1, $2)`,
+			fx.parent.ID, fx.child.ID)
+	})
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	content := parentSystemCommentContent(t, fx.parent.ID)
+	if !strings.Contains(content, "mention://agent/"+agentID) {
+		t.Errorf("expected parent-assignee mention in system comment, got: %s", content)
+	}
+	if got := countPendingTasksForAgent(t, fx.parent.ID, agentID); got != 0 {
+		t.Errorf("expected 0 pending tasks on parent (self-trigger guard), got %d", got)
+	}
+}
+
+// TestChildInReviewSelfTriggerGuard_AgentParentSquadChildSameLeader —
+// parent assigned to agent A, child assigned to a squad whose leader is
+// also agent A → task enqueue suppressed.
+func TestChildInReviewSelfTriggerGuard_AgentParentSquadChildSameLeader(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+	sq := newSquadCommentTriggerFixture(t)
+
+	setIssueAssigneeDirect(t, fx.parent.ID, "agent", sq.LeaderID)
+	setIssueAssigneeDirect(t, fx.child.ID, "squad", sq.SquadID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(),
+			`DELETE FROM agent_task_queue WHERE issue_id IN ($1, $2)`,
+			fx.parent.ID, fx.child.ID)
+	})
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	content := parentSystemCommentContent(t, fx.parent.ID)
+	if !strings.Contains(content, "mention://agent/"+sq.LeaderID) {
+		t.Errorf("expected parent-agent mention in system comment, got: %s", content)
+	}
+	if got := countPendingTasksForAgent(t, fx.parent.ID, sq.LeaderID); got != 0 {
+		t.Errorf("expected 0 pending tasks on parent (shared-leader guard), got %d", got)
+	}
+}
+
+// TestChildInReviewSelfTriggerGuard_SquadParentDifferentSquadSameLeader —
+// parent is squad A, child is squad B, both share the same leader → task
+// enqueue suppressed.
+func TestChildInReviewSelfTriggerGuard_SquadParentDifferentSquadSameLeader(t *testing.T) {
+	fx := newChildDoneFixture(t, "in_progress")
+	parentSquad := newSquadCommentTriggerFixture(t)
+
+	ctx := context.Background()
+	var childSquadID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO squad (workspace_id, name, description, leader_id, creator_id)
+		VALUES ($1, $2, '', $3, $4)
+		RETURNING id
+	`, testWorkspaceID, "Child InReview Shared Leader Squad", parentSquad.LeaderID, testUserID).
+		Scan(&childSquadID); err != nil {
+		t.Fatalf("create second squad: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM squad WHERE id = $1`, childSquadID)
+	})
+
+	setIssueAssigneeDirect(t, fx.parent.ID, "squad", parentSquad.SquadID)
+	setIssueAssigneeDirect(t, fx.child.ID, "squad", childSquadID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(),
+			`DELETE FROM agent_task_queue WHERE issue_id IN ($1, $2)`,
+			fx.parent.ID, fx.child.ID)
+	})
+
+	updateChildStatus(t, fx.child.ID, "in_review")
+
+	content := parentSystemCommentContent(t, fx.parent.ID)
+	if !strings.Contains(content, "mention://squad/"+parentSquad.SquadID) {
+		t.Errorf("expected parent-squad mention in system comment, got: %s", content)
+	}
+	if got := countPendingTasksForAgent(t, fx.parent.ID, parentSquad.LeaderID); got != 0 {
+		t.Errorf("expected 0 pending leader tasks on parent (cross-squad shared-leader guard), got %d", got)
+	}
+}

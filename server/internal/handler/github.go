@@ -1057,9 +1057,10 @@ func (h *Handler) advanceIssueToDone(ctx context.Context, issue db.Issue, worksp
 	// HTTP UpdateIssue / BatchUpdateIssues paths use. A merged PR is one of
 	// the most common ways a sub-issue actually reaches `done`, and skipping
 	// it here would leave the parent silent for the dominant completion path.
-	// notifyParentOfChildDone re-checks every guard (prev != done, parent
-	// exists, parent not terminal), so calling it unconditionally is safe.
-	h.notifyParentOfChildDone(ctx, issue, updated)
+	// notifyParentOfChildStatusChange re-checks every guard (prev != status,
+	// parent exists, parent not terminal), so calling it unconditionally is
+	// safe.
+	h.notifyParentOfChildStatusChange(ctx, issue, updated)
 
 	prefix := h.getIssuePrefix(ctx, issue.WorkspaceID)
 	resp := issueToResponse(updated, prefix)
