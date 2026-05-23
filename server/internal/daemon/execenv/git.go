@@ -1,7 +1,10 @@
 package execenv
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -9,8 +12,93 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
 )
+
+const (
+	maxOutputBytes = 64 * 1024 // 64KB
+	cmdTimeout     = 10 * time.Second
+)
+
+// WorktreeChanges holds extracted git diff information from a worktree.
+type WorktreeChanges struct {
+	ChangedFiles  []string
+	DiffStat      string
+	DiffSummary   string
+	CommitSHA     string
+	CommitMessage string
+}
+
+// ExtractWorktreeChanges extracts git diff and commit info from workDir.
+// Returns an empty WorktreeChanges if workDir is not a git repository.
+func ExtractWorktreeChanges(workDir string) WorktreeChanges {
+	if _, ok := detectGitRepo(workDir); !ok {
+		return WorktreeChanges{}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+
+	var result WorktreeChanges
+
+	// git diff --name-only HEAD (tracked changes)
+	if out := runGitCmd(ctx, workDir, "diff", "--name-only", "HEAD"); len(out) > 0 {
+		result.ChangedFiles = strings.Split(strings.TrimSpace(string(out)), "\n")
+	}
+
+	// git ls-files --others --exclude-standard (untracked files)
+	if out := runGitCmd(ctx, workDir, "ls-files", "--others", "--exclude-standard"); len(out) > 0 {
+		untracked := strings.Split(strings.TrimSpace(string(out)), "\n")
+		result.ChangedFiles = append(result.ChangedFiles, untracked...)
+	}
+
+	// git diff --stat HEAD
+	if out := runGitCmd(ctx, workDir, "diff", "--stat", "HEAD"); len(out) > 0 {
+		result.DiffStat = string(truncateOutput(out))
+	}
+
+	// git diff --shortstat HEAD (single-line summary)
+	if out := runGitCmd(ctx, workDir, "diff", "--shortstat", "HEAD"); len(out) > 0 {
+		result.DiffSummary = strings.TrimSpace(string(out))
+	}
+
+	// git log --oneline -n 1
+	if out := runGitCmd(ctx, workDir, "log", "--oneline", "-n", "1"); len(out) > 0 {
+		line := strings.TrimSpace(string(out))
+		if idx := strings.IndexByte(line, ' '); idx >= 0 {
+			result.CommitSHA = line[:idx]
+			result.CommitMessage = line[idx+1:]
+		} else {
+			result.CommitSHA = line
+		}
+	}
+
+	return result
+}
+
+// runGitCmd executes a git command in workDir with a timeout context.
+// Output is capped at maxOutputBytes. Returns nil on any error.
+func runGitCmd(ctx context.Context, workDir string, args ...string) []byte {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = workDir
+
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = io.Discard
+
+	if err := cmd.Run(); err != nil {
+		return nil
+	}
+
+	return truncateOutput(buf.Bytes())
+}
+
+// truncateOutput caps output at maxOutputBytes.
+func truncateOutput(b []byte) []byte {
+	if len(b) > maxOutputBytes {
+		return b[:maxOutputBytes]
+	}
+	return b
+}
 
 // detectGitRepo checks if dir is inside a git repository (regular or bare).
 // Returns the git root path and true if found.
