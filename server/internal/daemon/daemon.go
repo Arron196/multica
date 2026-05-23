@@ -2578,6 +2578,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 
 	switch result.Status {
 	case "completed":
+		// Extract worktree changes before building the result. Failure is
+		// non-fatal — we still return the task result even if extraction fails.
+		changes := execenv.ExtractWorktreeChanges(env.WorkDir)
+
 		if result.Output == "" {
 			// The agent completed successfully but produced no text output.
 			// This is valid — the agent may have done all its work via tool
@@ -2585,12 +2589,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// a normal completion so the task is not incorrectly marked as
 			// blocked.
 			return TaskResult{
-				Status:    "completed",
-				Comment:   "",
-				SessionID: result.SessionID,
-				WorkDir:   env.WorkDir,
-				EnvRoot:   env.RootDir,
-				Usage:     usageEntries,
+				Status:       "completed",
+				Comment:      "",
+				SessionID:    result.SessionID,
+				WorkDir:      env.WorkDir,
+				EnvRoot:      env.RootDir,
+				ChangedFiles: changes.ChangedFiles,
+				DiffStat:     changes.DiffStat,
+				Usage:        usageEntries,
 			}, nil
 		}
 		// Detect "poisoned" terminal output: the agent didn't reach a real
@@ -2610,17 +2616,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 				SessionID:     result.SessionID,
 				WorkDir:       env.WorkDir,
 				EnvRoot:       env.RootDir,
+				ChangedFiles:  changes.ChangedFiles,
+				DiffStat:      changes.DiffStat,
 				Usage:         usageEntries,
 				FailureReason: reason,
 			}, nil
 		}
 		return TaskResult{
-			Status:    "completed",
-			Comment:   result.Output,
-			SessionID: result.SessionID,
-			WorkDir:   env.WorkDir,
-			EnvRoot:   env.RootDir,
-			Usage:     usageEntries,
+			Status:       "completed",
+			Comment:      result.Output,
+			SessionID:    result.SessionID,
+			WorkDir:      env.WorkDir,
+			EnvRoot:      env.RootDir,
+			ChangedFiles: changes.ChangedFiles,
+			DiffStat:     changes.DiffStat,
+			Usage:        usageEntries,
 		}, nil
 	case "timeout":
 		// Surface session_id/work_dir so the chat resume pointer is kept

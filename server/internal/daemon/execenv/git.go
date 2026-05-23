@@ -209,3 +209,59 @@ func sanitizeName(name string) string {
 	}
 	return s
 }
+
+// WorktreeChanges holds the result of extracting file-level changes from a
+// worktree after task execution.
+type WorktreeChanges struct {
+	ChangedFiles []string
+	DiffStat     string
+}
+
+// ExtractWorktreeChanges inspects the git worktree at workDir and returns the
+// list of changed files (untracked + modified + staged) and a --stat summary.
+// Returns a zero-value struct on any error — callers must never treat extraction
+// failure as fatal.
+func ExtractWorktreeChanges(workDir string) WorktreeChanges {
+	if workDir == "" {
+		return WorktreeChanges{}
+	}
+
+	// Collect changed files: staged, unstaged, and untracked.
+	// git status --porcelain gives us all three in one pass.
+	statusCmd := exec.Command("git", "-C", workDir, "status", "--porcelain", "-u")
+	statusOut, err := statusCmd.Output()
+	if err != nil {
+		return WorktreeChanges{}
+	}
+
+	var files []string
+	for _, line := range strings.Split(strings.TrimSpace(string(statusOut)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// Porcelain format: XY filename (X=index, Y=worktree).
+		// Fields are separated by at least one space after the 2-char status.
+		if len(line) > 3 {
+			files = append(files, strings.TrimSpace(line[3:]))
+		}
+	}
+
+	if len(files) == 0 {
+		return WorktreeChanges{}
+	}
+
+	// Build a --stat diff for the summary.
+	// Use HEAD to cover both staged and unstaged changes against the branch base.
+	diffCmd := exec.Command("git", "-C", workDir, "diff", "--stat", "HEAD")
+	diffOut, err := diffCmd.Output()
+	if err != nil {
+		// Return files without stat — partial results are fine.
+		return WorktreeChanges{ChangedFiles: files}
+	}
+
+	return WorktreeChanges{
+		ChangedFiles: files,
+		DiffStat:     strings.TrimSpace(string(diffOut)),
+	}
+}
